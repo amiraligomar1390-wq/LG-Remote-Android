@@ -1,254 +1,288 @@
 package com.lgremote.app
 
+import android.app.Activity
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
-import android.widget.*
-import androidx.appcompat.app.AppCompatActivity
-import okhttp3.*
-import okio.ByteString
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.java_websocket.client.WebSocketClient
+import org.java_websocket.handshake.ServerHandshake
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
+import java.net.URI
+import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
+    private val worker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("lg_remote", MODE_PRIVATE) }
-    private val client by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .build()
-    }
-    private var socket: WebSocket? = null
-    private var pointerPath: String? = null
-    private var connected = false
+    private var controlSocket: WebSocketClient? = null
+    private var pointerSocket: WebSocketClient? = null
+    private var currentIp = ""
+    private lateinit var ipField: EditText
     private lateinit var status: TextView
-    private lateinit var ipInput: EditText
     private lateinit var connectButton: Button
-    private val key get() = prefs.getString("client_key", null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildUi()
-    }
 
-    private fun buildUi() {
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(20, 18, 20, 18)
-            setBackgroundColor(0xFF17191D.toInt())
+            setPadding(22, 18, 22, 24)
         }
-        val title = TextView(this).apply {
-            text = "LG  •  REMOTE"
-            textSize = 23f
-            setTextColor(0xFFFFFFFF.toInt())
+        val scroller = ScrollView(this)
+        val heading = TextView(this).apply {
+            text = "LG Remote"
+            textSize = 26f
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 14)
+            setPadding(0, 8, 0, 18)
         }
-        page.addView(title, matchWrap())
-        ipInput = EditText(this).apply {
-            hint = "IP تلویزیون (مثلاً 192.168.1.50)"
+        ipField = EditText(this).apply {
+            hint = "IP تلویزیون، مثال 192.168.1.50"
             setSingleLine(true)
-            textSize = 15f
-            setTextColor(0xFFFFFFFF.toInt())
-            setHintTextColor(0xFFB8BBC2.toInt())
-            setPadding(14, 8, 14, 8)
-            setBackgroundColor(0xFF30343B.toInt())
-            setText(prefs.getString("tv_ip", ""))
+            setText(prefs.getString("last_ip", "192.168.1.50"))
         }
-        page.addView(ipInput, LinearLayout.LayoutParams(-1, 52))
-        connectButton = makeButton("اتصال به تلویزیون")
-        connectButton.setOnClickListener { connect() }
-        page.addView(connectButton, fullButton())
+        connectButton = Button(this).apply {
+            text = "اتصال به تلویزیون"
+            setOnClickListener { connectToTv() }
+        }
         status = TextView(this).apply {
-            text = "● قطع اتصال"
-            textSize = 14f
+            text = "وضعیت: قطع"
+            textSize = 16f
             gravity = Gravity.CENTER
-            setTextColor(0xFFFF7777.toInt())
-            setPadding(0, 8, 0, 14)
+            setPadding(0, 12, 0, 12)
         }
-        page.addView(status, matchWrap())
 
-        val top = row(page)
-        add(top, "⏻", "پاور") { sendSsap("ssap://system/turnOff") }
-        add(top, "⚙", "تنظیمات") { sendSsap("ssap://system.launcher/open") }
-        add(top, "⌂", "خانه") { sendPointer("HOME") }
-        add(top, "↶", "برگشت") { sendPointer("BACK") }
+        page.addView(heading)
+        page.addView(ipField, matchWidth())
+        page.addView(connectButton, matchWidth())
+        page.addView(status, matchWidth())
 
         val pad = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(0, 18, 0, 18)
         }
-        val up = row(pad); add(up, "▲", "بالا") { sendPointer("UP") }
-        val middle = row(pad)
-        add(middle, "◀", "چپ") { sendPointer("LEFT") }
-        add(middle, "OK", "تأیید", true) { sendPointer("ENTER") }
-        add(middle, "▶", "راست") { sendPointer("RIGHT") }
-        val down = row(pad); add(down, "▼", "پایین") { sendPointer("DOWN") }
-        page.addView(pad, matchWrap())
+        pad.addView(buttonRow("↑") { sendKey("UP") })
+        pad.addView(buttonRow("←", "OK", "→",
+            { sendKey("LEFT") }, { sendKey("ENTER") }, { sendKey("RIGHT") }))
+        pad.addView(buttonRow("↓") { sendKey("DOWN") })
+        page.addView(pad, matchWidth())
 
-        val controls = row(page)
-        add(controls, "VOL +", "صدا") { sendSsap("ssap://audio/volumeUp") }
-        add(controls, "MUTE", "بی‌صدا") { sendSsap("ssap://audio/setMute", JSONObject().put("mute", true)) }
-        add(controls, "VOL −", "صدا") { sendSsap("ssap://audio/volumeDown") }
-        val channels = row(page)
-        add(channels, "CH +", "کانال") { sendSsap("ssap://tv/channelUp") }
-        add(channels, "CH −", "کانال") { sendSsap("ssap://tv/channelDown") }
+        page.addView(buttonRow("Back", "Home", "Settings",
+            { sendKey("BACK") }, { sendKey("HOME") }, { sendKey("MENU") }))
+        page.addView(buttonRow("Vol +", "Mute", "Vol −",
+            { sendKey("VOLUMEUP") }, { sendKey("MUTE") }, { sendKey("VOLUMEDOWN") }))
+        page.addView(buttonRow("Channel +", "Channel −",
+            { sendKey("CHANNELUP") }, { sendKey("CHANNELDOWN") }))
+        page.addView(buttonRow("Power off") { turnOffTv() })
 
-        val note = TextView(this).apply {
-            text = "گوشی و تلویزیون باید به یک شبکه Wi‑Fi متصل باشند."
-            textSize = 12f
+        scroller.addView(page)
+        setContentView(scroller)
+    }
+
+    private fun matchWidth() = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+    )
+
+    private fun buttonRow(label: String, action: () -> Unit): LinearLayout =
+        buttonRowInternal(listOf(label), listOf(action))
+
+    private fun buttonRow(a: String, b: String, c: String,
+                          aa: () -> Unit, bb: () -> Unit, cc: () -> Unit): LinearLayout =
+        buttonRowInternal(listOf(a, b, c), listOf(aa, bb, cc))
+
+    private fun buttonRow(a: String, b: String,
+                          aa: () -> Unit, bb: () -> Unit): LinearLayout =
+        buttonRowInternal(listOf(a, b), listOf(aa, bb))
+
+    private fun buttonRowInternal(labels: List<String>, actions: List<() -> Unit>): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setTextColor(0xFFB8BBC2.toInt())
-            setPadding(0, 14, 0, 0)
         }
-        page.addView(note, matchWrap())
-        setContentView(ScrollView(this).apply { addView(page) })
+        labels.forEachIndexed { index, label ->
+            val button = Button(this).apply {
+                text = label
+                isAllCaps = false
+                setOnClickListener { actions[index].invoke() }
+            }
+            row.addView(button, LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        return row
     }
 
-    private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)
-    private fun fullButton() = LinearLayout.LayoutParams(-1, 50).apply { topMargin = 8; bottomMargin = 4 }
-    private fun row(parent: LinearLayout) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
-        parent.addView(this, LinearLayout.LayoutParams(-1, -2))
-    }
-    private fun makeButton(label: String) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setTextColor(0xFFFFFFFF.toInt())
-        setBackgroundColor(0xFF343941.toInt())
-    }
-    private fun add(parent: LinearLayout, label: String, desc: String, accent: Boolean = false, action: () -> Unit) {
-        val b = Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = if (label.length > 3) 13f else 19f
-            setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(if (accent) 0xFFD71920.toInt() else 0xFF343941.toInt())
-            contentDescription = desc
-            setOnClickListener { action() }
-        }
-        parent.addView(b, LinearLayout.LayoutParams(0, 54, 1f).apply { setMargins(4, 4, 4, 4) })
+    private fun setStatus(message: String) {
+        runOnUiThread { status.text = "وضعیت: $message" }
     }
 
-    private fun connect() {
-        val ip = ipInput.text.toString().trim()
-        if (ip.isBlank() || ip.contains(" ")) {
-            toast("IP تلویزیون را درست وارد کن")
+    private fun connectToTv() {
+        val ip = ipField.text.toString().trim()
+        if (!ip.matches(Regex("""^(?:\d{1,3}\.){3}\d{1,3}$"""))) {
+            setStatus("آدرس IP معتبر نیست")
             return
         }
-        prefs.edit().putString("tv_ip", ip).apply()
-        socket?.close(1000, "Reconnect")
-        connected = false
-        pointerPath = null
-        setStatus("در حال اتصال…", 0xFFFFD166.toInt())
-        val request = Request.Builder().url("ws://$ip:3000").build()
-        socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                val reg = JSONObject()
-                    .put("type", "register")
-                    .put("id", "register_0")
-                    .put("payload", JSONObject()
-                        .put(" pairingType", "PROMPT")
-                        .put("manifest", manifest()))
-                webSocket.send(reg.toString())
-            }
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val obj = JSONObject(text)
-                    val type = obj.optString("type")
-                    if (type == "registered") {
-                        val clientKey = obj.optJSONObject("payload")?.optString("client-key")
-                        if (!clientKey.isNullOrBlank() && clientKey != "null") {
-                            prefs.edit().putString("client_key", clientKey).apply()
+        currentIp = ip
+        prefs.edit().putString("last_ip", ip).apply()
+        connectButton.isEnabled = false
+        setStatus("در حال برقراری ارتباط با $ip ...")
+        closeSockets()
+
+        worker.execute {
+            try {
+                val ws = object : WebSocketClient(URI("ws://$ip:3000")) {
+                    override fun onOpen(handshake: ServerHandshake?) {
+                        setStatus("ارتباط اولیه برقرار شد؛ درخواست مجوز...")
+                        val manifest = JSONObject().apply {
+                            put("manifestVersion", 1)
+                            put("appVersion", "1.0")
+                            put("appDescription", "LG webOS remote control")
+                            put("manifestCapabilities", org.json.JSONArray())
+                            put("localizedAppNames", JSONObject().put("en", "LG Remote"))
+                            put("permissions", org.json.JSONArray().apply {
+                                put("CONTROL_INPUT_TEXT")
+                                put("CONTROL_MOUSE_AND_KEYBOARD")
+                                put("READ_RUNNING_APPS")
+                                put("CONTROL_POWER")
+                                put("CONTROL_AUDIO")
+                                put("CONTROL_CHANNEL")
+                            })
                         }
-                        connected = true
-                        runOnUiThread { setStatus("متصل به تلویزیون", 0xFF71D99E.toInt()) }
-                        requestPointerSocket(webSocket)
-                    } else if (type == "response") {
-                        val payload = obj.optJSONObject("payload")
-                        val path = payload?.optString("socketPath")
-                        if (!path.isNullOrBlank() && path != "null") pointerPath = path
-                    } else if (type == "error") {
-                        runOnUiThread { setStatus("خطای ارتباط؛ مجوز تلویزیون را بررسی کن", 0xFFFF7777.toInt()) }
+                        val payload = JSONObject().apply {
+                            put("type", "register")
+                            put("id", "com.lgremote.android")
+                            put("payload", JSONObject().apply {
+                                put("pairingType", "PROMPT")
+                                put("forcePairing", false)
+                                put("manifest", manifest)
+                                val key = prefs.getString("client_key", null)
+                                if (!key.isNullOrBlank()) put("client-key", key)
+                            })
+                        }
+                        send(payload.toString())
                     }
-                } catch (_: Exception) { }
+
+                    override fun onMessage(message: String?) {
+                        if (message == null) return
+                        try {
+                            val data = JSONObject(message)
+                            val type = data.optString("type")
+                            if (type == "registered") {
+                                val key = data.optJSONObject("payload")?.optString("client-key")
+                                if (!key.isNullOrBlank() && key != "null") {
+                                    prefs.edit().putString("client_key", key).apply()
+                                }
+                                setStatus("ثبت شد؛ آماده اتصال کنترل")
+                                requestPointerSocket(this)
+                            } else if (type == "response") {
+                                val payload = data.optJSONObject("payload")
+                                val path = payload?.optString("socketPath")
+                                if (!path.isNullOrBlank() && path != "null") {
+                                    openPointerSocket(path)
+                                }
+                            } else if (type == "error") {
+                                setStatus("تلویزیون خطا برگرداند: ${data.optString("error")}")
+                            }
+                        } catch (_: Exception) {
+                            setStatus("پاسخ نامعتبر از تلویزیون")
+                        }
+                    }
+
+                    override fun onClose(code: Int, reason: String?, remote: Boolean) {
+                        setStatus("ارتباط قطع شد (${code})")
+                        runOnUiThread { connectButton.isEnabled = true }
+                    }
+
+                    override fun onError(ex: Exception?) {
+                        setStatus("خطای اتصال: ${ex?.message ?: "نامشخص"}")
+                        runOnUiThread { connectButton.isEnabled = true }
+                    }
+                }
+                controlSocket = ws
+                ws.connect()
+            } catch (e: Exception) {
+                setStatus("خطا: ${e.message}")
+                runOnUiThread { connectButton.isEnabled = true }
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                connected = false
-                runOnUiThread { setStatus("اتصال ناموفق: ${t.localizedMessage ?: "خطای شبکه"}", 0xFFFF7777.toInt()) }
+        }
+    }
+
+    private fun requestPointerSocket(ws: WebSocketClient) {
+        val request = JSONObject().apply {
+            put("type", "request")
+            put("id", "get-pointer-socket")
+            put("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
+            put("payload", JSONObject())
+        }
+        ws.send(request.toString())
+    }
+
+    private fun openPointerSocket(path: String) {
+        val pathWithSlash = if (path.startsWith("/")) path else "/$path"
+        val address = if (path.startsWith("ws://") || path.startsWith("wss://")) {
+            path
+        } else {
+            "ws://$currentIp:3001$pathWithSlash"
+        }
+        try {
+            val pointer = object : WebSocketClient(URI(address)) {
+                override fun onOpen(handshake: ServerHandshake?) {
+                    setStatus("متصل و آماده کنترل")
+                    runOnUiThread { connectButton.isEnabled = true }
+                }
+                override fun onMessage(message: String?) {}
+                override fun onClose(code: Int, reason: String?, remote: Boolean) {
+                    setStatus("اتصال کنترل قطع شد")
+                }
+                override fun onError(ex: Exception?) {
+                    setStatus("خطای کانال کنترل: ${ex?.message ?: "نامشخص"}")
+                }
             }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                connected = false
-                runOnUiThread { setStatus("قطع اتصال", 0xFFFF7777.toInt()) }
-            }
-        })
+            pointerSocket = pointer
+            pointer.connect()
+        } catch (e: Exception) {
+            setStatus("خطای کانال کنترل: ${e.message}")
+        }
     }
 
-    private fun manifest(): JSONObject {
-        val permissions = JSONObject()
-            .put("CONTROL_AUDIO", JSONObject())
-            .put("CONTROL_INPUT_TEXT", JSONObject())
-            .put("CONTROL_MOUSE_AND_KEYBOARD", JSONObject())
-            .put("CONTROL_POWER", JSONObject())
-            .put("READ_CURRENT_CHANNEL", JSONObject())
-            .put("READ_RUNNING_APPS", JSONObject())
-            .put("READ_TV_CHANNEL_LIST", JSONObject())
-            .put("WRITE_NOTIFICATION_TOAST", JSONObject())
-        return JSONObject()
-            .put("manifestVersion", 1)
-            .put("appVersion", "1.0")
-            .put("signed", JSONObject().put("created", "2026-12-12").put("appId", "com.lgremote.app"))
-            .put("permissions", permissions)
-    }
-
-    private fun requestPointerSocket(ws: WebSocket) {
-        val msg = JSONObject()
-            .put("type", "request")
-            .put("id", "pointer_1")
-            .put("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
-        ws.send(msg.toString())
-    }
-
-    private fun sendSsap(uri: String, payload: JSONObject = JSONObject()) {
-        val ws = socket
-        if (!connected || ws == null) { toast("اول به تلویزیون وصل شو"); return }
-        ws.send(JSONObject().put("type", "request").put("id", "cmd_${System.nanoTime()}")
-            .put("uri", uri).put("payload", payload).toString())
-    }
-
-    private fun sendPointer(button: String) {
-        if (!connected) { toast("اول به تلویزیون وصل شو"); return }
-        val path = pointerPath
-        if (path.isNullOrBlank()) {
-            toast("در حال آماده‌سازی کنترل؛ دوباره امتحان کن")
+    private fun sendKey(key: String) {
+        val ws = pointerSocket
+        if (ws == null || !ws.isOpen) {
+            Toast.makeText(this, "اول به تلویزیون وصل شو", Toast.LENGTH_SHORT).show()
             return
         }
-        // The pointer socket uses a separate websocket endpoint returned by webOS.
-        val ip = ipInput.text.toString().trim()
-        val pointerUrl = if (path.startsWith("ws")) path else "ws://$ip:3000$path"
-        val pointer = client.newWebSocket(Request.Builder().url(pointerUrl).build(), object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send("type:button\nname:$button\n\n")
-                webSocket.close(1000, "done")
-            }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                runOnUiThread { toast("ارسال فرمان انجام نشد") }
-            }
-        })
+        ws.send("type:button\nname:$key\n\n")
     }
 
-    private fun setStatus(text: String, color: Int) {
-        status.text = "● $text"
-        status.setTextColor(color)
+    private fun turnOffTv() {
+        val ws = controlSocket
+        if (ws == null || !ws.isOpen) {
+            Toast.makeText(this, "اول به تلویزیون وصل شو", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val request = JSONObject().apply {
+            put("type", "request")
+            put("uri", "ssap://system/turnOff")
+            put("payload", JSONObject())
+        }
+        ws.send(request.toString())
     }
-    private fun toast(message: String) = runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+
+    private fun closeSockets() {
+        try { pointerSocket?.close() } catch (_: Exception) {}
+        try { controlSocket?.close() } catch (_: Exception) {}
+        pointerSocket = null
+        controlSocket = null
+    }
 
     override fun onDestroy() {
-        socket?.close(1000, "App closed")
-        client.dispatcher.executorService.shutdown()
+        closeSockets()
+        worker.shutdownNow()
         super.onDestroy()
     }
 }
